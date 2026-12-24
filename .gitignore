@@ -1,0 +1,30 @@
+# Python environments and generated files
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+
+# Frontend dependencies and production build
+node_modules/
+dist/
+
+# Local configuration and secrets
+.env
+.env.*
+!.env.example
+
+# Datasets and bulky media
+FF_Dataset/
+Celeb_DF/
+*.mp4
+*.zip
+
+# Model weights/checkpoints (typically very large or separately licensed)
+*.pth
+*.pt
+*.h5
+
+# Editor / OS noise
+.DS_Store
+Thumbs.db
+.vscode/
