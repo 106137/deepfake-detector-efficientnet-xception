@@ -25,14 +25,14 @@ CPU mode is supported with a small batch size. A CUDA-enabled PyTorch build and 
 
 ## Get the project
 
-After this project is published, clone it and open its directory:
+Clone this repository and open its directory:
 
 ```powershell
-git clone https://github.com/<YOUR-ACCOUNT>/<YOUR-REPOSITORY>.git
-cd <YOUR-REPOSITORY>
+git clone https://github.com/106137/deepfake-detector-efficientnet-xception.git
+cd deepfake-detector-efficientnet-xception
 ```
 
-Replace both placeholders with the live GitHub account and repository name. On Linux/macOS, the same clone command works in a terminal; `cd` into the repository directory afterward.
+On Linux/macOS, the same clone command works in a terminal; `cd` into the repository directory afterward.
 
 ## Install dependencies
 
