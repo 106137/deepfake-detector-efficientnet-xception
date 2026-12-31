@@ -1,0 +1,50 @@
+{
+  "accuracy": 0.46511627906976744,
+  "precision": 0.3888888888888889,
+  "recall": 0.3684210526315789,
+  "f1_score": 0.3783783783783784,
+  "roc_auc": 0.5767543859649122,
+  "ensemble_weights": {
+    "xception": 0.5,
+    "efficientnet_b4": 0.5
+  },
+  "individual_models": {
+    "efficientnet_b4": {
+      "accuracy": 0.5116279069767442,
+      "precision": 0.4166666666666667,
+      "recall": 0.2631578947368421,
+      "f1_score": 0.3225806451612903,
+      "roc_auc": 0.48684210526315785
+    },
+    "xception": {
+      "accuracy": 0.5581395348837209,
+      "precision": 0.5,
+      "recall": 0.631578947368421,
+      "f1_score": 0.5581395348837209,
+      "roc_auc": 0.6096491228070176
+    }
+  },
+  "test_samples": 43,
+  "note": "Preliminary balanced-subset evaluation (48 videos per binary class, 3 frames per video, 2 Stage 1 epochs + 1 Stage 2 epoch); not a full-dataset benchmark.",
+  "dataset": {
+    "source_root": "FF_Dataset/FaceForensics++_C23",
+    "training_faces": 201,
+    "validation_faces": 42,
+    "test_faces": 43,
+    "total_faces": 286,
+    "real_faces": 144,
+    "fake_faces": 142,
+    "split_grouping": "by source video",
+    "frames_per_video": 3,
+    "videos_per_binary_class": 48,
+    "fake_classes": [
+      "Deepfakes",
+      "Face2Face",
+      "FaceShifter",
+      "FaceSwap",
+      "NeuralTextures",
+      "DeepFakeDetection"
+    ],
+    "seed": 42
+  }
+}

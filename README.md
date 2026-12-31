@@ -112,23 +112,23 @@ If that image is not available in your checkout, try another clear face photo yo
 
 ## Train on FaceForensics++
 
-Request access to [FaceForensics++](https://github.com/ondyari/FaceForensics) from its maintainers and download the original and manipulated videos. Put the downloaded tree under `FF_Dataset/` so it contains `original_sequences/` and `manipulated_sequences/` directories. Do not commit the dataset or downloaded model files.
+Request access to [FaceForensics++](https://github.com/ondyari/FaceForensics) from its maintainers and download the authorized dataset. The Kaggle C23 layout is read directly from `FF_Dataset/FaceForensics++_C23/` with an `original/` directory and the manipulation directories (`Deepfakes/`, `Face2Face/`, `FaceShifter/`, `FaceSwap/`, `NeuralTextures/`, and `DeepFakeDetection/`). Source videos are never moved or copied. Do not commit the dataset or downloaded model files.
 
 With the dataset organized as above, extract frames and train both backbones:
 
 Windows PowerShell:
 
 ```powershell
-.\.venv\Scripts\python.exe train_pipeline.py --data-dir FF_Dataset\extracted_faces --results-dir results --extract-videos --training-source faceforensics_dataset
+.\.venv\Scripts\python.exe train_pipeline.py --dataset-root "FF_Dataset\FaceForensics++_C23" --data-dir results\extracted_faces --results-dir results --extract-videos --videos-per-class 48 --frames-per-video 3 --stage1-epochs 2 --stage2-epochs 1 --training-source faceforensics_dataset
 ```
 
 Linux/macOS:
 
 ```bash
-.venv/bin/python train_pipeline.py --data-dir FF_Dataset/extracted_faces --results-dir results --extract-videos --training-source faceforensics_dataset
+.venv/bin/python train_pipeline.py --dataset-root "FF_Dataset/FaceForensics++_C23" --data-dir results/extracted_faces --results-dir results --extract-videos --videos-per-class 48 --frames-per-video 3 --stage1-epochs 2 --stage2-epochs 1 --training-source faceforensics_dataset
 ```
 
-Extraction uses MTCNN's pretrained face detector; the first run may download its detector weights. Full training uses ImageNet initialization and can take substantial time and memory, especially on CPU. For a small authorized subset, add `--max-videos-per-class 10`; this is only a development run, not a representative evaluation. You can adjust the two training stages with `--stage1-epochs` and `--stage2-epochs`.
+The sample command extracts 48 real and 48 fake videos, balanced as eight videos from each of the six fake-manipulation folders, with three frames per clip. MTCNN uses eye landmarks with a 1.3× crop margin; face crops are stored separately under `results/extracted_faces/`. The first run may download MTCNN and ImageNet weights. This small, short-epoch run is for development and is not a representative benchmark. You can adjust the two training stages with `--stage1-epochs` and `--stage2-epochs`.
 
 Training saves:
 

@@ -1,11 +1,8 @@
-"""CPU-safe FaceForensics++ training, evaluation, and explainability pipeline.
+"""CPU-safe C23 FaceForensics++ extraction, training, and evaluation pipeline.
 
-Dataset layout for real runs:
-    FF_Dataset/extracted_faces/real/*.{jpg,png,...}
-    FF_Dataset/extracted_faces/fake/*.{jpg,png,...}
-
-Run ``python train_pipeline.py --smoke-test`` to exercise both backbone shapes,
-training phases, metrics, and artifact writers on generated (non-research) data.
+Reads source videos in place from ``FF_Dataset/FaceForensics++_C23`` and writes
+balanced face crops and reports under ``results/``. Use ``--smoke-test`` for a
+generated-data check; synthetic outputs are not research results.
 """
 from __future__ import annotations
 
@@ -39,6 +36,15 @@ from torchvision.models import EfficientNet_B4_Weights, efficientnet_b4
 import timm
 
 IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".bmp", ".webp"}
+VIDEO_EXTENSIONS = {".mp4", ".avi", ".mov", ".mkv"}
+DEFAULT_FAKE_CLASSES = (
+    "Deepfakes",
+    "Face2Face",
+    "FaceShifter",
+    "FaceSwap",
+    "NeuralTextures",
+    "DeepFakeDetection",
+)
 MEAN = torch.tensor([0.485, 0.456, 0.406]).view(3, 1, 1)
 STD = torch.tensor([0.229, 0.224, 0.225]).view(3, 1, 1)
 
@@ -78,6 +84,33 @@ def collect_dataset(data_dir: Path, smoke_test: bool) -> list[tuple[Any, int]]:
     if min(counts) < 3:
         raise ValueError(f"Need at least 3 readable images in each class; found real={counts[0]}, fake={counts[1]}.")
     return samples
+
+
+def split_dataset_indices(
+    samples: list[tuple[Any, int]], labels: np.ndarray, seed: int
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Split by source video (rather than extracted frame) to prevent leakage."""
+    video_groups: dict[str, list[int]] = {}
+    for index, (source, _label) in enumerate(samples):
+        if isinstance(source, Image.Image):
+            key = f"synthetic-{index}"
+        else:
+            name = Path(source).name
+            key = name.rsplit("_frame", 1)[0] if "_frame" in name else Path(source).stem
+        video_groups.setdefault(key, []).append(index)
+    group_names = np.asarray(list(video_groups))
+    group_labels = np.asarray([labels[video_groups[name][0]] for name in group_names])
+    train_groups, remaining_groups = train_test_split(
+        group_names, test_size=0.30, random_state=seed, stratify=group_labels
+    )
+    remaining_labels = np.asarray([labels[video_groups[name][0]] for name in remaining_groups])
+    val_groups, test_groups = train_test_split(
+        remaining_groups, test_size=0.50, random_state=seed, stratify=remaining_labels
+    )
+    to_indices = lambda groups: np.asarray(
+        [index for name in groups for index in video_groups[name]], dtype=np.int64
+    )
+    return to_indices(train_groups), to_indices(val_groups), to_indices(test_groups)
 
 
 class FaceDataset(Dataset):
@@ -157,15 +190,19 @@ def train_phase(
         model.eval()
         val_loss_sum = 0.0
         val_total = 0
+        val_correct = 0
         with torch.no_grad():
             for images, labels in val_loader:
                 images, labels = images.to(device), labels.to(device)
-                val_loss_sum += criterion(model(images).reshape(-1), labels).item() * labels.numel()
+                val_logits = model(images).reshape(-1)
+                val_loss_sum += criterion(val_logits, labels).item() * labels.numel()
+                val_correct += ((val_logits >= 0) == labels.bool()).sum().item()
                 val_total += labels.numel()
         record = {
             "loss": total_loss / max(total, 1),
             "accuracy": correct / max(total, 1),
             "val_loss": val_loss_sum / max(val_total, 1),
+            "val_accuracy": val_correct / max(val_total, 1),
         }
         history.append(record)
         logging.info("%s stage %d epoch %d/%d loss=%.4f acc=%.3f val_loss=%.4f",
@@ -183,27 +220,62 @@ def predict(model: nn.Module, loader: DataLoader, device: torch.device) -> np.nd
     return np.concatenate(probabilities)
 
 
-def extract_video_faces(dataset_root: Path, frames_per_video: int, max_videos_per_class: int) -> int:
-    """Detect, eye-align, and save 1.3x-margin face crops from FF++ videos."""
+def extract_video_faces(
+    dataset_root: Path,
+    output_root: Path,
+    frames_per_video: int,
+    videos_per_class: int,
+    fake_classes: tuple[str, ...],
+    seed: int,
+) -> int:
+    """Extract a deterministic, balanced subset without moving source videos."""
     import cv2
     from facenet_pytorch import MTCNN
 
+    dataset_root = dataset_root.expanduser().resolve()
+    output_root = output_root.expanduser().resolve()
+    real_dir = dataset_root / "original"
+    if not real_dir.is_dir():
+        raise FileNotFoundError(f"Real video directory not found: {real_dir}")
+    missing_fake_dirs = [name for name in fake_classes if not (dataset_root / name).is_dir()]
+    if missing_fake_dirs:
+        raise FileNotFoundError(f"Missing fake video directories under {dataset_root}: {missing_fake_dirs}")
+
+    def find_videos(folder: Path) -> list[Path]:
+        return sorted(
+            (path for path in folder.rglob("*") if path.is_file() and path.suffix.lower() in VIDEO_EXTENSIONS),
+            key=lambda path: path.as_posix().lower(),
+        )
+
+    rng = random.Random(seed)
+    video_sets: list[tuple[int, str, list[Path]]] = []
+    real_videos = find_videos(real_dir)
+    if not real_videos:
+        raise FileNotFoundError(f"No supported videos found inside {real_dir}")
+    real_count = min(videos_per_class, len(real_videos))
+    video_sets.append((0, "original", sorted(rng.sample(real_videos, real_count))))
+
+    per_fake_class = videos_per_class // len(fake_classes)
+    remainder = videos_per_class % len(fake_classes)
+    for class_index, class_name in enumerate(fake_classes):
+        available = find_videos(dataset_root / class_name)
+        requested = per_fake_class + (1 if class_index < remainder else 0)
+        if len(available) < requested:
+            raise ValueError(f"{class_name} has {len(available)} videos; {requested} required for the balanced subset.")
+        video_sets.append((1, class_name, sorted(rng.sample(available, requested))))
+
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     detector = MTCNN(keep_all=True, device=device)
-    output_root = dataset_root / "extracted_faces"
-    videos_by_class = {
-        0: sorted((dataset_root / "original_sequences").rglob("*.mp4")),
-        1: sorted((dataset_root / "manipulated_sequences").rglob("*.mp4")),
-    }
-    if not videos_by_class[0] or not videos_by_class[1]:
-        raise FileNotFoundError("Expected original_sequences and manipulated_sequences video folders under the dataset root.")
+    logging.info("Source dataset (read-only): %s", dataset_root)
+    logging.info("Balanced subset: %d real + %d fake clips over %d manipulation classes; %d frames/clip",
+                 len(video_sets[0][2]), sum(len(videos) for _, _, videos in video_sets[1:]),
+                 len(fake_classes), frames_per_video)
     saved = 0
-    for label, videos in videos_by_class.items():
+    for label, category, videos in video_sets:
         class_name = "fake" if label else "real"
-        selected = videos[:max_videos_per_class] if max_videos_per_class else videos
         destination = output_root / class_name
         destination.mkdir(parents=True, exist_ok=True)
-        for video_path in selected:
+        for video_number, video_path in enumerate(videos, start=1):
             capture = cv2.VideoCapture(str(video_path))
             frame_count = int(capture.get(cv2.CAP_PROP_FRAME_COUNT))
             if frame_count <= 0:
@@ -237,11 +309,16 @@ def extract_video_faces(dataset_root: Path, frames_per_video: int, max_videos_pe
                 crop = aligned[y1:y2, x1:x2]
                 if crop.size == 0:
                     continue
-                filename = f"{video_path.stem}_frame{frame_index:06d}.jpg"
-                cv2.imwrite(str(destination / filename), cv2.cvtColor(crop, cv2.COLOR_RGB2BGR))
-                saved += 1
+                # Include class and relative parent to prevent duplicate C23 stems overwriting crops.
+                video_key = f"{category}_{video_path.parent.name}_{video_path.stem}"
+                filename = f"{video_key}_frame{frame_index:06d}.jpg"
+                output_path = destination / filename
+                if not output_path.is_file() and cv2.imwrite(str(output_path), cv2.cvtColor(crop, cv2.COLOR_RGB2BGR)):
+                    saved += 1
+            if video_number % 10 == 0 or video_number == len(videos):
+                logging.info("%s videos: %d/%d; extracted faces so far: %d", category, video_number, len(videos), saved)
             capture.release()
-        logging.info("MTCNN extracted %d %s faces from %d videos", saved, class_name, len(selected))
+        logging.info("MTCNN processed %d %s videos from %s", len(videos), class_name, category)
     logging.info("MTCNN alignment used eye landmarks and a 1.3x bounding-box margin")
     return saved
 
@@ -281,6 +358,7 @@ def save_artifacts(
     labels: np.ndarray,
     histories: dict[str, list[dict[str, float]]],
     device: torch.device,
+    dataset_summary: dict[str, Any],
 ) -> dict[str, float]:
     result_dir.mkdir(parents=True, exist_ok=True)
     ensemble = 0.5 * probabilities["xception"] + 0.5 * probabilities["efficientnet_b4"]
@@ -292,9 +370,20 @@ def save_artifacts(
         "f1_score": f1_score(labels, predicted, zero_division=0),
         "roc_auc": roc_auc_score(labels, ensemble) if len(np.unique(labels)) == 2 else float("nan"),
         "ensemble_weights": {"xception": 0.5, "efficientnet_b4": 0.5},
+        "individual_models": {},
         "test_samples": int(len(labels)),
         "note": "Smoke-test metrics use generated synthetic images and are not research results." if any(isinstance(item[0], Image.Image) for item in test_samples) else "",
+        "dataset": dataset_summary,
     }
+    for model_name, model_probabilities in probabilities.items():
+        model_predictions = (model_probabilities >= 0.5).astype(int)
+        metrics["individual_models"][model_name] = {
+            "accuracy": accuracy_score(labels, model_predictions),
+            "precision": precision_score(labels, model_predictions, zero_division=0),
+            "recall": recall_score(labels, model_predictions, zero_division=0),
+            "f1_score": f1_score(labels, model_predictions, zero_division=0),
+            "roc_auc": roc_auc_score(labels, model_probabilities) if len(np.unique(labels)) == 2 else float("nan"),
+        }
     matrix = confusion_matrix(labels, predicted, labels=[0, 1])
     fig, axis = plt.subplots(figsize=(5.5, 4.5))
     axis.imshow(matrix, cmap="Blues")
@@ -306,18 +395,25 @@ def save_artifacts(
     fig.savefig(result_dir / "confusion_matrix.png", dpi=160)
     plt.close(fig)
 
-    fig, axes = plt.subplots(1, 2, figsize=(10, 4))
+    fig, axes = plt.subplots(2, 2, figsize=(10, 7))
     for model_name in ("xception", "efficientnet_b4"):
-        losses, accuracies = [], []
+        losses, val_losses, accuracies, val_accuracies = [], [], [], []
         for phase in (1, 2):
             values = histories[f"{model_name}_stage{phase}"]
             losses.extend(item["loss"] for item in values)
+            val_losses.extend(item["val_loss"] for item in values)
             accuracies.extend(item["accuracy"] for item in values)
-        axes[0].plot(range(1, len(losses) + 1), losses, marker="o", label=model_name)
-        axes[1].plot(range(1, len(accuracies) + 1), accuracies, marker="o", label=model_name)
-    axes[0].set(title="Training Loss", xlabel="Epoch", ylabel="BCE loss")
-    axes[1].set(title="Training Accuracy", xlabel="Epoch", ylabel="Accuracy", ylim=(0, 1.05))
-    for axis in axes:
+            val_accuracies.extend(item["val_accuracy"] for item in values)
+        epochs = range(1, len(losses) + 1)
+        axes[0, 0].plot(epochs, losses, marker="o", label=model_name)
+        axes[0, 1].plot(epochs, val_losses, marker="o", label=model_name)
+        axes[1, 0].plot(epochs, accuracies, marker="o", label=model_name)
+        axes[1, 1].plot(epochs, val_accuracies, marker="o", label=model_name)
+    axes[0, 0].set(title="Training Loss", xlabel="Epoch", ylabel="BCE loss")
+    axes[0, 1].set(title="Validation Loss", xlabel="Epoch", ylabel="BCE loss")
+    axes[1, 0].set(title="Training Accuracy", xlabel="Epoch", ylabel="Accuracy", ylim=(0, 1.05))
+    axes[1, 1].set(title="Validation Accuracy", xlabel="Epoch", ylabel="Accuracy", ylim=(0, 1.05))
+    for axis in axes.flat:
         axis.grid(alpha=0.25)
         axis.legend(fontsize=8)
     fig.tight_layout()
@@ -335,6 +431,8 @@ def save_artifacts(
         file.write("Weighted ensemble (Xception 0.5 + EfficientNet-B4 0.5)\n")
         for key in ("accuracy", "precision", "recall", "roc_auc", "f1_score"):
             file.write(f"{key}: {metrics[key]:.4f}\n")
+        for model_name, values in metrics["individual_models"].items():
+            file.write(f"{model_name}: " + ", ".join(f"{key}={value:.4f}" for key, value in values.items()) + "\n")
         file.write(f"confusion_matrix [real,fake]: {matrix.tolist()}\n")
         if metrics["note"]:
             file.write(f"WARNING: {metrics['note']}\n")
@@ -343,7 +441,10 @@ def save_artifacts(
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--data-dir", type=Path, default=Path("FF_Dataset/extracted_faces"))
+    parser.add_argument("--dataset-root", type=Path, default=Path("FF_Dataset/FaceForensics++_C23"),
+                        help="Existing Kaggle C23 dataset root; videos are read in place.")
+    parser.add_argument("--data-dir", type=Path, default=Path("results/extracted_faces"),
+                        help="Destination for extracted face crops (does not alter the source dataset).")
     parser.add_argument("--results-dir", type=Path, default=Path("results"))
     parser.add_argument("--batch-size", type=int, default=None)
     parser.add_argument("--stage1-epochs", type=int, default=10)
@@ -351,8 +452,11 @@ def main() -> int:
     parser.add_argument("--training-source", choices=("custom_dataset", "faceforensics_dataset"), default="custom_dataset",
                         help="Set faceforensics_dataset only when training on the licensed FaceForensics++ dataset.")
     parser.add_argument("--extract-videos", action="store_true", help="Extract aligned faces from FF++ videos before training.")
-    parser.add_argument("--frames-per-video", type=int, default=10)
-    parser.add_argument("--max-videos-per-class", type=int, default=0, help="Optional extraction cap; 0 processes all videos.")
+    parser.add_argument("--frames-per-video", type=int, default=3)
+    parser.add_argument("--videos-per-class", type=int, default=48,
+                        help="Balanced videos per binary label; fake videos are split evenly across the listed fake classes.")
+    parser.add_argument("--fake-classes", type=str, default=",".join(DEFAULT_FAKE_CLASSES),
+                        help="Comma-separated fake class folder names under the C23 dataset root.")
     parser.add_argument("--smoke-test", action="store_true", help="Use generated synthetic images; outputs are not research results.")
     args = parser.parse_args()
 
@@ -369,17 +473,36 @@ def main() -> int:
         stage1_epochs = stage2_epochs = 1
     else:
         stage1_epochs, stage2_epochs = args.stage1_epochs, args.stage2_epochs
+    fake_classes = tuple(name.strip() for name in args.fake_classes.split(",") if name.strip())
+    if not fake_classes and not args.smoke_test:
+        parser.error("--fake-classes must include at least one class when extracting videos")
     if args.extract_videos:
-        extract_video_faces(args.data_dir.parent, args.frames_per_video, args.max_videos_per_class)
+        extract_video_faces(
+            args.dataset_root,
+            args.data_dir,
+            args.frames_per_video,
+            args.videos_per_class,
+            fake_classes,
+            seed=42,
+        )
     samples = collect_dataset(args.data_dir, args.smoke_test)
     labels = np.asarray([label for _, label in samples], dtype=np.int64)
-    indices = np.arange(len(samples))
-    if args.smoke_test:
-        train_idx, remaining = train_test_split(indices, test_size=0.5, random_state=42, stratify=labels)
-        val_idx, test_idx = train_test_split(remaining, test_size=0.5, random_state=42, stratify=labels[remaining])
-    else:
-        train_idx, remaining = train_test_split(indices, test_size=0.30, random_state=42, stratify=labels)
-        val_idx, test_idx = train_test_split(remaining, test_size=0.5, random_state=42, stratify=labels[remaining])
+    train_idx, val_idx, test_idx = split_dataset_indices(samples, labels, seed=42)
+    dataset_summary = {
+        "source_root": "synthetic smoke-test" if args.smoke_test else str(args.dataset_root),
+        "training_faces": int(len(train_idx)),
+        "validation_faces": int(len(val_idx)),
+        "test_faces": int(len(test_idx)),
+        "total_faces": int(len(samples)),
+        "real_faces": int(np.sum(labels == 0)),
+        "fake_faces": int(np.sum(labels == 1)),
+        "split_grouping": "by source video",
+        "frames_per_video": args.frames_per_video if args.extract_videos else None,
+        "videos_per_binary_class": args.videos_per_class if args.extract_videos else None,
+        "fake_classes": list(fake_classes) if args.extract_videos else None,
+        "seed": 42,
+    }
+    logging.info("dataset split by source video: train=%d val=%d test=%d faces", len(train_idx), len(val_idx), len(test_idx))
 
     model_specs = {"efficientnet_b4": 224, "xception": 299}
     models: dict[str, nn.Module] = {}
@@ -402,7 +525,7 @@ def main() -> int:
     flattened = {f"{name}_stage{phase}": histories[name][f"stage{phase}"]
                  for name in histories for phase in (1, 2)}
     metrics = save_artifacts(args.results_dir, [samples[i] for i in test_idx], 299, models,
-                             probabilities, labels[test_idx], flattened, device)
+                             probabilities, labels[test_idx], flattened, device, dataset_summary)
     for key in ("accuracy", "precision", "recall", "roc_auc", "f1_score"):
         logging.info("%s=%.4f", key, metrics[key])
     checkpoint_dir = args.results_dir / "checkpoints"

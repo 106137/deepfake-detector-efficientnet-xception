@@ -16,6 +16,7 @@ dist/
 # Datasets and bulky media
 FF_Dataset/
 Celeb_DF/
+results/extracted_faces/
 *.mp4
 *.zip
 
